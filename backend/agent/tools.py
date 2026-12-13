@@ -10,33 +10,6 @@ import requests
 from agent.adapters import ADAPTERS, get_adapter, list_sources
 from agent.adapters.base import _num
 
-# --- Pencatat durasi tool (pengujian Bab 5); lihat apply_timing_patch.py ---
-import functools as _functools
-
-
-def timed_tool(fn):
-    """Catat durasi tiap function tool ke stdout. Tidak mengubah perilaku tool."""
-    name = fn.__name__
-
-    @_functools.wraps(fn)
-    async def wrapper(*args, **kwargs):
-        t0 = time.perf_counter()
-        status = "ok"
-        result = None
-        try:
-            result = await fn(*args, **kwargs)
-            return result
-        except Exception as e:  # dicatat lalu dilempar ulang apa adanya
-            status = f"ERR:{type(e).__name__}"
-            raise
-        finally:
-            dur = time.perf_counter() - t0
-            head = " ".join(str(result).split())[:80] if result is not None else ""
-            print(f"⏱ TOOL {name} dur={dur:.2f}s status={status} | {head}", flush=True)
-
-    return wrapper
-# --- akhir pencatat durasi ---
-
 # Interval untuk re-verifikasi (10 menit)
 REVERIFY_INTERVAL = 600
 
@@ -155,6 +128,30 @@ def _resolve_account(source: str):
 
 # ==================== INTERNAL HELPER ====================
 
+def _is_valid_card_product(p) -> bool:
+    """A product is renderable as a card only if it has the fields the
+    frontend actually displays (name, price, source). We've seen Gemini
+    hand-craft stub products like {"id": 74, "name": "..."} with no price
+    — those render as blank cards with "RpNaN" and "Link tidak tersedia",
+    which looks broken to the user. Enforce minimum shape so bad cards
+    never reach the carousel."""
+    if not isinstance(p, dict):
+        return False
+    if not p.get("name"):
+        return False
+    # Price must be a positive real number. _num() returns 0 on garbage,
+    # so a 0-price product is just as suspicious as NaN.
+    try:
+        price = float(p.get("price"))
+    except (TypeError, ValueError):
+        return False
+    if price <= 0:
+        return False
+    if not p.get("source"):
+        return False
+    return True
+
+
 async def _send_product_cards_internal(products: list):
     """
     Internal function untuk kirim product cards ke frontend dan DB.
@@ -164,6 +161,22 @@ async def _send_product_cards_internal(products: list):
 
     state = auth_state.get("agent_state", {})
     session_id = state.get("conversation_session_id")
+
+    # Shape validation — drop anything the carousel can't render. See
+    # _is_valid_card_product docstring for the "RpNaN / Link tidak tersedia"
+    # bug this prevents.
+    before = len(products)
+    products = [p for p in products if _is_valid_card_product(p)]
+    dropped = before - len(products)
+    if dropped:
+        logging.warning(
+            f"⚠️ PRODUCT_CARDS dropped {dropped}/{before} invalid product(s) "
+            "(missing name/price/source — would have rendered as blank card)"
+        )
+
+    if not products:
+        logging.error("❌ PRODUCT_CARDS CALLED WITH EMPTY LIST — skipping")
+        return
 
     # Save to DB
     if session_id:
@@ -183,21 +196,37 @@ async def _send_product_cards_internal(products: list):
 
     # Send to frontend
     room = auth_state.get("room_ref")
-    if room:
-        try:
-            await asyncio.sleep(2)
-            payload = json.dumps({
-                "type": "PRODUCT_CARDS",
-                "products": products
-            }).encode("utf-8")
-            await room.local_participant.publish_data(
-                payload,
-                reliable=True,
-                topic="PRODUCT_DATA"
-            )
-            logging.info("📤 PRODUCT_CARDS SENT REALTIME")
-        except Exception as e:
-            logging.error(f"❌ Failed realtime PRODUCT_CARDS: {e}")
+    if not room:
+        # Loud failure — this used to be a silent skip, which is how
+        # "Happy ngomong biasa tanpa nampilin kartu" happened without any
+        # log trail. If room_ref is None here, the agent entrypoint
+        # (agent.py:485 `auth_state["room_ref"] = room`) never ran or got
+        # cleared — check the agent startup logs.
+        logging.error(
+            f"❌ PRODUCT_CARDS NOT SENT: room_ref is None "
+            f"(products count={len(products)}, session={session_id})"
+        )
+        return
+
+    try:
+        # Small delay so the agent's spoken "nih kartunya..." lands before
+        # the cards animate in. 2 seconds is intentional; don't shorten
+        # without checking the voice/UI timing.
+        await asyncio.sleep(2)
+        payload = json.dumps({
+            "type": "PRODUCT_CARDS",
+            "products": products
+        }).encode("utf-8")
+        await room.local_participant.publish_data(
+            payload,
+            reliable=True,
+            topic="PRODUCT_DATA"
+        )
+        logging.info(
+            f"📤 PRODUCT_CARDS SENT REALTIME (count={len(products)})"
+        )
+    except Exception as e:
+        logging.error(f"❌ Failed realtime PRODUCT_CARDS: {e}")
 
 async def _send_review_cards_internal(product_name: str, reviews: list):
     """
@@ -529,7 +558,6 @@ def _normalize_city(raw: str | None) -> str | None:
 
 
 @function_tool
-@timed_tool
 async def get_user_city() -> str:
     """
     Get the user's current city, auto-detected from their browser's GPS.
@@ -596,7 +624,6 @@ def _coerce_product(p):
 
 
 @function_tool
-@timed_tool
 async def send_product_cards(products: list) -> str:
     """
     Explicitly send product cards to the frontend display.
@@ -604,6 +631,13 @@ async def send_product_cards(products: list) -> str:
     carousel UI (showing more overwhelms the user when they're listening).
     Pass the products you consider the best matches first. After sending
     cards, only confirm that they are visible; do not read every card aloud.
+
+    Use this ONLY to re-show / narrow products from the most recent
+    search_product() results — e.g. "yang Toko Hijau aja", "yang
+    rating tertinggi dulu". Do NOT hand-craft product dicts here (name
+    + id + partial fields): the carousel renders them as blank cards
+    with 'RpNaN'. If you want different products, run search_product()
+    again with the right query.
     """
     # Normalize every item to a dict regardless of whether Gemini sent dict
     # or JSON-string. See _coerce_product's docstring for why this matters.
@@ -611,6 +645,33 @@ async def send_product_cards(products: list) -> str:
     # Drop any that failed to coerce (empty dict) so we don't send junk
     # cards to the carousel.
     normalized = [p for p in normalized if p]
+
+    # Cross-reference with the most recent search_product() results. If a
+    # product in the LLM's payload isn't in that cache, it was either
+    # hand-crafted from memory or carried over from a before-filter session
+    # — drop it. This is what stopped "search 'laptop gaming' still shows
+    # Under Armour" (the LLM was reusing a stale uncached list).
+    cached = auth_state.get("last_search_products") or []
+    cached_keys = {
+        (str(p.get("source")), str(p.get("id")))
+        for p in cached
+        if p.get("id") is not None
+    }
+    if cached_keys:
+        filtered = []
+        dropped_names = []
+        for p in normalized:
+            key = (str(p.get("source")), str(p.get("id")))
+            if key in cached_keys:
+                filtered.append(p)
+            else:
+                dropped_names.append(p.get("name") or "?")
+        if dropped_names:
+            logging.warning(
+                f"⚠️ send_product_cards dropped {len(dropped_names)} product(s) "
+                f"not in last_search_products cache: {dropped_names}"
+            )
+        normalized = filtered
 
     if not normalized:
         # Never publish an empty PRODUCT_CARDS payload — the frontend
@@ -646,8 +707,86 @@ async def send_product_cards(products: list) -> str:
     return summary
 
 
+# ──────────────────────────────────────────────────────────────────────
+# Query-intent rules used by search_product() to drop cross-category
+# contamination. Dummy seed data is noisy: a laptop bag's description
+# mentions "laptop", an earbuds description mentions "iPhone/Samsung", a
+# charger's keywords mention "smartphone" etc — without these guards a
+# search for "laptop" surfaces Ransel Laptop TravelPack, a search for "hp"
+# surfaces chargers, and so on. Each rule maps:
+#   - triggers: substrings in the user's query that fire this intent
+#   - allowed_categories: whitelist of categories the result MUST be in
+#   - name_excludes: accessory words that disqualify a product-name hit
+#     even inside the allowed category
+# Keep the trigger list intent-specific (not brand-specific) so a search
+# like "samsung" still returns both phones and TVs.
+_INTENT_RULES: list[dict] = [
+    {
+        "triggers": {
+            "laptop", "notebook", "macbook", "thinkpad", "ideapad",
+            "ultrabook", "chromebook", "komputer",
+        },
+        "allowed_categories": {"gadget & tech"},
+        "name_excludes": {
+            "tas", "ransel", "backpack", "sleeve", "pouch",
+            "case", "stand", "cooler", "pad",
+        },
+    },
+    {
+        "triggers": {
+            "handphone", "smartphone", "ponsel",
+            "iphone", "galaxy", "redmi", "poco", "oppo", "vivo", "realme",
+        },
+        "allowed_categories": {"gadget & tech"},
+        "name_excludes": {
+            "case", "charger", "cable", "kabel", "holder", "stand",
+            "power bank", "powerbank",
+            "earphone", "earbuds", "headset", "headphone",
+            "smartwatch", "tablet", "ipad", "ring light", "tripod",
+        },
+    },
+    # Standalone "hp" is tricky because it matches too easily inside words
+    # ("shop", "hpv" etc.), so require a word boundary via space/edges.
+    {
+        "triggers": {" hp ", " hp", "hp "},
+        "allowed_categories": {"gadget & tech"},
+        "name_excludes": {
+            "case", "charger", "cable", "kabel", "holder", "stand",
+            "power bank", "powerbank",
+            "earphone", "earbuds", "headset", "headphone",
+            "smartwatch", "tablet", "ipad", "ring light", "tripod",
+        },
+    },
+    {
+        "triggers": {"sepatu", "sneakers", "running shoes"},
+        "allowed_categories": {"lifestyle"},
+        "name_excludes": {"rak sepatu", "pembersih sepatu"},
+    },
+    {
+        "triggers": {"headset", "headphone", "earphone", "earbuds"},
+        "allowed_categories": {"gadget & tech"},
+        "name_excludes": set(),
+    },
+    {
+        "triggers": {"televisi", " tv ", " tv", "tv "},
+        "allowed_categories": {"gadget & tech"},
+        "name_excludes": set(),
+    },
+]
+
+
+def _match_query_intent(q_lower: str) -> dict | None:
+    """Return the first matching intent rule, or None. Pad the query with
+    spaces so word-boundary triggers (e.g. ' hp ') can match at edges too."""
+    padded = f" {q_lower} "
+    for rule in _INTENT_RULES:
+        for trig in rule["triggers"]:
+            if trig in padded or trig.strip() == q_lower.strip():
+                return rule
+    return None
+
+
 @function_tool
-@timed_tool
 async def search_product(
     query: str = "",
     category: str = "",
@@ -697,31 +836,45 @@ async def search_product(
 
     if query:
         q_lower = query.lower()
+
+        # STEP 1 — Permissive substring match across name, keywords,
+        # description.
+        #
+        # We DO need description matching because some stores (e.g. Oren)
+        # have no `keywords` field and their product NAMES are brand-model
+        # strings ("Acer Nitro 5 i5 8GB RTX 3050") with no generic category
+        # word in them — so a user who says "laptop" would never match any
+        # Oren laptop if we only looked at name/keywords.
+        #
+        # Description matching is intentionally noisy; we clean it up in the
+        # intent filter below (laptop bags' descriptions mention "laptop",
+        # charger descriptions mention "handphone", etc. — these get dropped
+        # by the category + name-exclude rules).
         products = [
             p for p in products
             if q_lower in (p.get("name") or "").lower()
-            or q_lower in (p.get("description") or "").lower()
             or q_lower in (p.get("keywords") or "").lower()
+            or q_lower in (p.get("description") or "").lower()
         ]
-        phone_queries = {
-        "handphone", "hp", "smartphone", "ponsel",
-        "samsung", "iphone", "xiaomi", "oppo", "vivo", "realme", "poco",
-    }
-    if query and any(pq in query.lower() for pq in phone_queries):
-        laptop_keywords = {
-            "laptop", "notebook", "macbook", "chromebook",
-            "ultrabook", "gaming pc", "pc desktop", "monitor",
-            "keyboard", "mouse", "charger", "cable", "case",
-            "earphone", "earbuds", "headphone", "speaker",
-            "smartwatch", "watch", "tablet", "ipad",
-        }
-        products = [
-            p for p in products
-            if not any(
-                lk in (p.get("name") or "").lower()
-                for lk in laptop_keywords
-            )
-        ]
+
+        # STEP 2 — Intent-based filtering.
+        # When the user says "laptop" they mean the computer, not a laptop
+        # bag, laptop stand, laptop cooler. Each rule: triggers that detect
+        # the intent, whitelisted categories (result MUST be in one of
+        # these), and name-excludes (accessory words that disqualify a
+        # product name even inside the allowed category).
+        intent = _match_query_intent(q_lower)
+        if intent:
+            allowed_cats = intent["allowed_categories"]
+            name_excludes = intent["name_excludes"]
+            products = [
+                p for p in products
+                if (p.get("category") or "").lower() in allowed_cats
+                and not any(
+                    ex in (p.get("name") or "").lower()
+                    for ex in name_excludes
+                )
+            ]
     if category:
         cat_lower = category.lower()
         products = [
@@ -822,7 +975,6 @@ async def search_product(
     return result
 
 @function_tool
-@timed_tool
 async def send_review_cards(product_id: int, source: str) -> str:
     """
     Fetch reviews for a product and display them as cards in the chat.
@@ -878,7 +1030,6 @@ async def send_review_cards(product_id: int, source: str) -> str:
         return f"Error: {str(e)}"
 
 @function_tool
-@timed_tool
 async def get_product_detail(product_id: int, source: str) -> str:
 
     adapter, _, error = _resolve_account(source)
@@ -922,9 +1073,11 @@ async def get_product_detail(product_id: int, source: str) -> str:
             if len(reviews) > 5:
                 reviews_section += f"(ada {len(reviews) - 5} review lagi)\n"
 
-        await _send_link_card_internal(
-            f"Produk — {p.get('name', 'Unknown')}", p.get('link')
-        )
+        # Per user policy: don't push a LINK_CARD to the chat area for
+        # product browsing. Product cards (right panel) already carry the
+        # "Lihat di Toko" button, so a separate chat link is redundant.
+        # LINK_CARDs in the chat are reserved for post-checkout order
+        # confirmation and review cards.
 
         return (
             f"📦 Detail Produk ({adapter.label}):\n"
@@ -946,7 +1099,6 @@ async def get_product_detail(product_id: int, source: str) -> str:
 
 
 @function_tool
-@timed_tool
 async def get_product_from_search_index(index: int) -> str:
     """
     Get product ID and source from the last search results by index (1-based).
@@ -970,7 +1122,6 @@ async def get_product_from_search_index(index: int) -> str:
 # ==================== GENERAL TOOLS ====================
 
 @function_tool
-@timed_tool
 async def get_weather(city: str) -> str:
     """Get current weather for a given city."""
     try:
@@ -994,7 +1145,6 @@ WEB_SEARCH_TIMEOUT_SEC = 15.0
 
 
 @function_tool
-@timed_tool
 async def web_search(query: str) -> str:
     """Search the internet for information."""
     try:
@@ -1084,7 +1234,6 @@ async def login_with_stored_credentials(source: str = "") -> str:
 
 
 @function_tool
-@timed_tool
 async def login(source: str = "") -> str:
     """
     Log in to the user's own linked e-commerce account(s).
@@ -1103,7 +1252,6 @@ async def login(source: str = "") -> str:
 
 
 @function_tool
-@timed_tool
 async def logout(source: str = "") -> str:
     """
     Logout from one (or all) e-commerce store(s).
@@ -1135,7 +1283,6 @@ async def logout(source: str = "") -> str:
 
 
 @function_tool
-@timed_tool
 async def check_login_status(source: str = "") -> str:
     """
     Check if the user is currently logged in.
@@ -1160,7 +1307,6 @@ async def check_login_status(source: str = "") -> str:
 
 
 @function_tool
-@timed_tool
 async def check_voice_status() -> str:
     """Check current voice verification status."""
     state = auth_state.get("agent_state", {})
@@ -1192,7 +1338,6 @@ async def check_voice_status() -> str:
 # ==================== USER TOOLS ====================
 
 @function_tool
-@timed_tool
 async def get_shopkupay_balance(source: str) -> str:
     """
     Get user's e-wallet balance/saldo on a specific store. Each store brands
@@ -1230,7 +1375,6 @@ async def get_shopkupay_balance(source: str) -> str:
 # ==================== CART TOOLS ====================
 
 @function_tool
-@timed_tool
 async def add_to_cart(product_id: int, source: str, quantity: int = 1) -> str:
     """
     Add a product to the shopping cart of a specific store. Requires login
@@ -1266,7 +1410,6 @@ async def add_to_cart(product_id: int, source: str, quantity: int = 1) -> str:
 
 
 @function_tool
-@timed_tool
 async def get_cart(source: str) -> str:
     """
     Get current items in the shopping cart of a specific store, with cart link.
@@ -1300,10 +1443,9 @@ async def get_cart(source: str) -> str:
             result += f"  {item.get('quantity')}x Rp {price:,.0f} = Rp {subtotal:,.0f}\n"
             result += f"  (Cart ID: {item.get('id')})\n\n"
 
-        result += f"💰 Total: Rp {total:,.0f}\n\n"
-        result += f"🔗 Link Keranjang: {adapter.cart_link()}"
-
-        await _send_link_card_internal(f"Keranjang — {adapter.label}", adapter.cart_link())
+        result += f"💰 Total: Rp {total:,.0f}\n"
+        # Per user policy: no cart-link LINK_CARD in chat. LINK_CARDs are
+        # reserved for post-checkout order confirmation and review cards.
 
         return result
 
@@ -1313,7 +1455,6 @@ async def get_cart(source: str) -> str:
 
 
 @function_tool
-@timed_tool
 async def remove_from_cart(cart_id: int, source: str) -> str:
     """
     Remove an item from a specific store's cart using cart_id.
@@ -1349,19 +1490,34 @@ async def remove_from_cart(cart_id: int, source: str) -> str:
 # ==================== CHECKOUT TOOLS (PROTECTED) ====================
 
 @function_tool
-@timed_tool
-async def checkout(source: str, payment_method: str = "GoPay") -> str:
+async def checkout(source: str, payment_method: str = "") -> str:
     """
     Complete the purchase and create an order from a specific store's cart items.
-    Payment methods: VA_BCA, VA_BRI, VA_Mandiri, GoPay, OVO, ShopeePay, DANA,
-    or the store's own e-wallet — pass "ShopKuPay" for Toko Oren, "TokoKuPay"
-    for Toko Hijau (NOT interchangeable, each store only recognizes its own
-    wallet name and silently leaves the order unpaid if you send the wrong
-    one).
+
+    Payment methods ARE NOT THE SAME between stores — each store's API
+    silently accepts an unknown method and leaves the order permanently
+    unpaid (no error returned). So you MUST pick a method from the correct
+    store's list:
+
+      source="oren" (Toko Oren) accepts:
+        ShopKuPay, GoPay, OVO, DANA, VA_BCA, VA_BRI, VA_Mandiri, ShopeePay
+
+      source="hijau" (Toko Hijau) accepts:
+        TokoKuPay, BCA_VA, MANDIRI_VA, COD
+
+    Note the DIFFERENT NAMING for VAs between stores (Oren: VA_BCA,
+    VA_Mandiri; Hijau: BCA_VA, MANDIRI_VA) and that these methods only
+    exist in ONE store:
+      - ShopKuPay, GoPay, OVO, DANA, ShopeePay, VA_BRI → Oren only
+      - TokoKuPay, COD → Hijau only
+
+    If the user asks for a method not available in the target store, tell
+    them it's unavailable and offer the alternatives from that store's
+    list. Do NOT silently substitute.
 
     Args:
-        source: store code to checkout on, e.g. "oren" or "hijau"
-        payment_method: one of the payment methods listed above
+        source: store code to checkout on, "oren" or "hijau"
+        payment_method: one of the methods from the correct store's list
 
     ⚠️ This action requires voice verification for security.
     """
@@ -1375,6 +1531,22 @@ async def checkout(source: str, payment_method: str = "GoPay") -> str:
 
     if not account["is_logged_in"]:
         return f"Lo harus login dulu ke {adapter.label} sebelum checkout."
+
+    # Whitelist check BEFORE touching the real API so a mismatched method
+    # never reaches the store's permissive normalizer (which would accept
+    # it and silently leave the order unpaid — exactly how "Hijau accepted
+    # a ShopeePay order that never got paid" happens).
+    if not payment_method:
+        return (
+            f"Pilih metode bayar dulu buat {adapter.label}. Yang tersedia: "
+            f"{', '.join(adapter.accepted_payment_methods)}."
+        )
+    if not adapter.is_payment_method_accepted(payment_method):
+        return (
+            f"❌ {adapter.label} gak nerima '{payment_method}'. "
+            f"Yang tersedia di toko ini: "
+            f"{', '.join(adapter.accepted_payment_methods)}. Pilih salah satu."
+        )
 
     try:
         cart_items = await adapter.get_cart(account["token"])
@@ -1439,7 +1611,6 @@ async def checkout(source: str, payment_method: str = "GoPay") -> str:
 # ==================== ORDER TOOLS ====================
 
 @function_tool
-@timed_tool
 async def get_order_history(source: str) -> str:
     """
     Get order history with links, for a specific store.
@@ -1476,9 +1647,9 @@ async def get_order_history(source: str) -> str:
             result += f"  Metode Bayar: {order.get('payment_method', '-')}\n"
             result += f"  🔗 Link: {adapter.order_link(order.get('id'))}\n\n"
 
-        result += f"🔗 Lihat Semua Pesanan: {adapter.orders_link()}"
-
-        await _send_link_card_internal(f"Semua Pesanan — {adapter.label}", adapter.orders_link())
+        # Per user policy: no orders-list LINK_CARD in chat. LINK_CARDs
+        # are reserved for post-checkout order confirmation (checkout())
+        # and per-order detail (get_order_detail()), plus review cards.
 
         return result
 
@@ -1488,7 +1659,6 @@ async def get_order_history(source: str) -> str:
 
 
 @function_tool
-@timed_tool
 async def get_order_detail(order_id: int, source: str) -> str:
     """
     Get detailed information about a specific order by order ID, on a
@@ -1532,11 +1702,11 @@ async def get_order_detail(order_id: int, source: str) -> str:
             result += f"• {item.get('name_snapshot', 'Unknown')}\n"
             result += f"  {item.get('quantity')}x Rp {price_at_purchase:,.0f} = Rp {subtotal:,.0f}\n"
 
-        result += f"\n🔗 Link Pesanan: {adapter.order_link(order_id)}"
-
-        await _send_link_card_internal(
-            f"Pesanan #{order_id} — {adapter.label}", adapter.order_link(order_id)
-        )
+        # Per user policy: no order-detail LINK_CARD in chat here.
+        # LINK_CARDs are reserved for post-checkout order confirmation
+        # (checkout() tool) and review cards. If the user wants to click
+        # through an existing order, they can use the "Pesanan" button in
+        # the sidebar.
 
         if order.get('status') == 'pending':
             result += f"\n\n⚠️ Pesanan ini belum dibayar. Mau bayar sekarang?"
@@ -1549,7 +1719,6 @@ async def get_order_detail(order_id: int, source: str) -> str:
 
 
 @function_tool
-@timed_tool
 async def pay_order(order_id: int, source: str) -> str:
     """
     Pay for a pending order on a specific store. Only works for orders with

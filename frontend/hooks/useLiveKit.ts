@@ -71,6 +71,18 @@ export function useLiveKit({
 
     const [uiState, setUiState] = useState<UiState>("IDLE");
     const [isAgentSpeaking, setIsAgentSpeaking] = useState(false);
+    // Mirror of isAgentSpeaking in a ref so the VAD loop (defined in
+    // a useRef that captures values at mount time) can read the current
+    // value every frame. Critical because echo cancellation is disabled
+    // during verification recording — if the VAD loop reads agent-speaking
+    // via a stale closure value it'll happily record the agent's own voice
+    // bleeding through the speakers and the resulting ECAPA embedding
+    // scores ~0% against the user's enrollment ("verifikasi suara sampe 0%"
+    // bug).
+    const isAgentSpeakingRef = useRef(false);
+    useEffect(() => {
+        isAgentSpeakingRef.current = isAgentSpeaking;
+    }, [isAgentSpeaking]);
     const [isAgentThinking, setIsAgentThinking] = useState(false);
     // Flipped on when the backend watchdog says Happy has been silent in
     // "thinking" state longer than STUCK_TIMEOUT_SEC — i.e. likely a dead
@@ -227,9 +239,54 @@ export function useLiveKit({
         // same device fought the live conversation's audio pipeline for the
         // mic/CPU, which is what was causing the agent's replies to stall
         // for many seconds every time verification was retried mid-call.
-        const liveMicTrack = micTrackRef.current?.mediaStreamTrack;
+        //
+        // Race-condition note: on laptop Chrome the mic-permission dialog
+        // and device enumeration take long enough that the first user turn
+        // can trigger START_RECORD *before* createLocalAudioTrack() returns
+        // in joinRoom(). On mobile the permission is usually pre-granted
+        // and this never happens, which is why verification "sometimes
+        // doesn't start on laptop but always works on phone" was the bug
+        // pattern. Poll up to 3 seconds for the track to appear instead of
+        // bailing instantly — if it still isn't there, send a FAIL result
+        // so the backend resets `is_verifying` immediately (otherwise the
+        // backend's 30-second watchdog blocks any re-trigger that whole
+        // window).
+        let liveMicTrack = micTrackRef.current?.mediaStreamTrack;
+        if (!liveMicTrack) {
+            const waitStart = performance.now();
+            while (
+                !liveMicTrack &&
+                performance.now() - waitStart < 3000
+            ) {
+                await new Promise((r) => setTimeout(r, 100));
+                liveMicTrack = micTrackRef.current?.mediaStreamTrack;
+            }
+        }
         if (!liveMicTrack) {
             onVerifyStatusRef.current("❌ Mic belum siap, coba lagi");
+            // Tell the backend we aborted so it can reset is_verifying now
+            // and try again on the next user turn (don't make it wait for
+            // the 30-second watchdog).
+            try {
+                await roomRef.current?.localParticipant.publishData(
+                    new TextEncoder().encode(
+                        JSON.stringify({
+                            type: "VOICE_ABORT",
+                            reason: "mic_not_ready",
+                            ts: Date.now(),
+                        }),
+                    ),
+                    // Separate topic from VOICE_RESULT (which backend only
+                    // accepts via server-side admin push to prevent forged
+                    // VERIFIED packets). VOICE_ABORT is just a client-side
+                    // "I couldn't start recording" hint — it can only
+                    // trigger a retry, never a VERIFIED decision — so it's
+                    // safe to accept from the browser.
+                    { reliable: true, topic: "VOICE_ABORT" },
+                );
+            } catch {
+                /* best-effort */
+            }
             return;
         }
 
@@ -352,7 +409,21 @@ export function useLiveKit({
             const elapsed = now - lastTick;
             lastTick = now;
 
-            if (!recording && rms > START) {
+            // Agent-speaker-bleed guard. With echoCancellation disabled for
+            // the raw-audio take (see applyConstraints above), the mic
+            // picks up Happy's own voice from the laptop speakers loud
+            // enough to cross the VAD threshold. Without this guard the
+            // VAD would start recording Happy, feed ECAPA the agent's
+            // voice, and score ~0% against the user's enrollment.
+            //
+            // Don't START recording while the agent is speaking. If we're
+            // already mid-recording and the agent starts (user asked
+            // something that triggered an immediate reply), don't count
+            // those frames as speech so the SILENCE_MS stop condition can
+            // still fire naturally once the user actually stops too.
+            const agentNow = isAgentSpeakingRef.current;
+
+            if (!recording && rms > START && !agentNow) {
                 recorder.start();
                 recording = true;
                 recordStartedAt = now;
@@ -360,7 +431,7 @@ export function useLiveKit({
             }
 
             if (recording) {
-                if (rms < STOP) {
+                if (rms < STOP || agentNow) {
                     silenceStart ??= now;
                     const paused = now - silenceStart;
                     if (paused > SILENCE_MS && speechMs >= MIN_SPEECH_MS) {

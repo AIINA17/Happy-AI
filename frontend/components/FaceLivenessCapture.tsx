@@ -61,7 +61,6 @@ interface Props {
     open: boolean;
     onOpenChange: (open: boolean) => void;
     onResult?: (outcome: FaceVerifyOutcome) => void;
-    notifyAgent?: boolean;
 }
 
 type ChallengeType = "blink" | "mouth" | "turn";
@@ -191,7 +190,6 @@ export default function FaceLivenessCapture({
     open,
     onOpenChange,
     onResult,
-    notifyAgent = true,
 }: Props) {
     const SERVER_URL = `${process.env.NEXT_PUBLIC_SERVER_URL}/face`;
 
@@ -390,7 +388,6 @@ export default function FaceLivenessCapture({
             if (livenessTokenRef.current) {
                 form.append("liveness_token", livenessTokenRef.current);
             }
-            form.append("notify_agent", String(notifyAgent));
             // Single-use server-side — clear it regardless of outcome so a
             // retry after this always goes through startSession() again
             // (which fetches a fresh challenge) instead of resending a token
@@ -404,12 +401,8 @@ export default function FaceLivenessCapture({
             });
 
             const result = await res.json();
-            const resultStatus =
-                typeof result.status === "string"
-                    ? result.status.toUpperCase()
-                    : "";
 
-            if (res.ok && resultStatus === "LIVENESS_FAILED") {
+            if (res.ok && result.status === "LIVENESS_FAILED") {
                 const text =
                     result.message ||
                     "Sesi liveness tidak valid atau kedaluwarsa. Coba lagi.";
@@ -425,7 +418,7 @@ export default function FaceLivenessCapture({
                         }),
                     2000,
                 );
-            } else if (res.ok && resultStatus === "VERIFIED") {
+            } else if (res.ok && result.status === "VERIFIED") {
                 const text = `Cocok — similarity ${result.similarity?.toFixed(3)}`;
                 setPhase("result");
                 setMessage(text);
@@ -438,12 +431,7 @@ export default function FaceLivenessCapture({
                         }),
                     1500,
                 );
-            } else if (
-                res.ok &&
-                (resultStatus === "DENIED" ||
-                    resultStatus === "NO_FACE_ENROLLMENT" ||
-                    result.verified === false)
-            ) {
+            } else if (res.ok && result.status === "DENIED") {
                 const text = `Tidak cocok — similarity ${result.similarity?.toFixed(3)}`;
                 setPhase("result");
                 setMessage(text);
@@ -458,9 +446,7 @@ export default function FaceLivenessCapture({
                 );
             } else {
                 const text =
-                    result.message ||
-                    result.detail ||
-                    `Verifikasi gagal${res.status ? ` (HTTP ${res.status})` : ""}.`;
+                    result.message || result.detail || "Verifikasi gagal.";
                 setPhase("result");
                 setMessage(text);
                 toast.error(text);
